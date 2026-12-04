@@ -53,4 +53,5 @@ C:\Users\Administrator\.claude\skills\kingdee-xingkong-development\
 ## 验证
 
 - 账表列顺序、`ShowErrMessage` 重载、`MessageBoxType` 枚举、`ListHeader.ColIndex`、`IRptParams` 成员均已用本地 `Kingdee.BOS.Core.dll` / `Kingdee.BOS.Contracts.dll` 反射核对。
+- 保存后刷新（`AfterDoOperation` + `View.Refresh()`）、`INSERT EXEC` 列顺序问题、多键加权回写与 `OUTPUT` 兜底来自实际项目排错，已脱敏后收录。
 - 技能经过“无技能基线测试 → 写技能 → 读技能复测”流程，针对基线答错的三处（`ReportHeader.ColIndex`、生产领料单表名、`NULL`/工艺匹配）做了明确纠正。

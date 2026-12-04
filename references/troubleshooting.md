@@ -342,3 +342,84 @@ $type.GetProperties() | ForEach-Object { "$($_.PropertyType.Name) $($_.Name)" }
 - 只处理目标字段 Key。
 - 加 `recalculating` 标志，进入计算前置 true，结束后置 false。
 - 计算保持幂等，每次都从基础值全量重算，不做累加。
+
+## 24. 保存后界面看不到插件直接写库的值
+
+**现象**：操作插件在保存时直接 SQL 回写了字段；数据库里已经是最新值，但当前界面仍显示旧值，退出重进才正常。
+
+**根因**：操作插件在 `EndOperationTransaction` 里改的是数据库，保存操作返回给表单的数据里没有这些值，表单模型不会自动重载。
+
+**修复**：单据上再注册一个表单插件，保存成功后刷新：
+
+```csharp
+public override void AfterDoOperation(AfterDoOperationEventArgs e)
+{
+    base.AfterDoOperation(e);
+
+    if (e.Operation == null) return;
+
+    string op = e.Operation.Operation;
+    if (string.IsNullOrWhiteSpace(op)) op = e.Operation.Id;
+    if (!string.Equals(op, "Save", StringComparison.OrdinalIgnoreCase)) return;
+
+    if (e.OperationResult != null && !e.OperationResult.IsSuccess) return;
+
+    try { this.View.Refresh(); }
+    catch { this.View.UpdateView(); }
+}
+```
+
+注意：
+
+- 操作插件里没有 `View`，刷新必须放表单插件；
+- 保存失败不要刷新，避免刷掉未保存的输入；
+- `View.Refresh()` 是整单重载，光标/页签可能回到默认位置。
+
+## 25. 存储过程在 SSMS 有数据，插件里取不到
+
+**现象**：SSMS 里 `EXEC dbo.proc` 能返回几千行，插件里读出来是空字典/空列表，字段没写进去。
+
+**排查顺序**：
+
+1. **嵌套 INSERT EXEC**：`INSERT INTO #t EXEC dbo.proc` 在 `proc` 内部已有 `INSERT ... EXEC` 时会直接报错，不是过程坏了。直接 `EXEC` 读结果，或改调内层过程。
+2. **列顺序错位**：`INSERT ... EXEC` 按位置写入；内层过程最终 SELECT 增删/调序后，外层临时表也要同步。错误行常指向内层过程最后一条 SELECT，报 8114/类型转换。
+3. **宽结果集与列名映射**：几十列 × 几千行搬到 `DynamicObject` 再按中文别名取值，容易受映射/超时影响。
+4. **异常被吞**：`try { ... } catch { }` 会让失败完全静默。诊断时先去掉 catch，或把异常写到日志/临时表。
+5. **匹配键**：先确认结果集里确实有该键，再逐列对比编码、型号、材质、工艺、尺寸。
+
+**修复方向**：不要在外层 `INSERT EXEC` 包装；能下推就下推成 `INSERT EXEC 内层过程 → GROUP BY → UPDATE`，只把最终值写回。
+
+## 26. 诊断脚本查询为空
+
+**现象**：诊断脚本有的段有数据，有的段全空。
+
+**常见原因**：脚本参数还是占位符（如 `@BillNo = 'XXX'`），按单号查的段自然为空。
+
+**修复**：
+
+```sql
+-- 单号不存在时自动取最近一张，避免空结果
+if not exists (select 1 from 单据头 where FBILLNO = @BillNo)
+begin
+    select top 1 @BillNo = FBILLNO
+    from 单据头
+    where FBILLNO is not null
+    order by FID desc;
+end
+```
+
+- 诊断脚本先打印“本次实际使用的单号”，再分段查询；
+- 重存储过程冒烟测试用 `set rowcount 1; exec dbo.proc; set rowcount 0;`，只返回一行，能验证执行和列结构又不刷屏；
+- 结果为空时按“过程能执行 → 明细有行 → 汇总有行 → 键能匹配”逐段缩小范围。
+
+## 27. 多键匹配取不到成本/价格
+
+**现象**：按物料 + 型号 + 材质 + 工艺 + 尺寸取加权成本，有时候取不到或取到 0。
+
+**排查**：
+
+1. 结果集里同一键是否有多行；插件是否循环赋值导致后行覆盖前行（应 `SUM(金额)/SUM(数量)`）。
+2. 键两侧字符串是否完全一致：前后空格、大小写、`Φ/φ`、`×/X`、`mm`、`.0`。
+3. 是否只用了物料编码：同一产品换了编码时，按产品名称再兜底一次。
+4. 汇总的 `SUM(数量)` 是否为 0、`SUM(金额)` 是否为 NULL；这两种情况不应写值。
+5. 用 `OUTPUT` 记录已更新分录，兜底只补没匹配上的行（decimal 默认常是 0，不是 NULL）。

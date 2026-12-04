@@ -188,6 +188,41 @@ private bool HasField(string fieldKey)
 
 批号字段返回 `DynamicObject`，内码取 `obj["Id"]`；分录表批号列存的是批号主档 ID，不是界面文本。批号文本可能承载长度等业务属性：有稳定分隔符时先解析文本，解析不到再按「物料 + 批号主档 ID」查入库历史；查不到不要覆盖人工值。完整模式见 `references/autofill-and-lot.md`。
 
+### 2.9 保存后刷新界面
+
+操作插件在保存事务里直接 SQL 回写的值，不在保存返回的表单数据里；数据库已更新，界面仍是旧值。表单插件在 `AfterDoOperation` 里重新加载：
+
+```csharp
+using System;
+using Kingdee.BOS.Core.Bill.PlugIn;
+using Kingdee.BOS.Core.DynamicForm.PlugIn.Args;
+
+public override void AfterDoOperation(AfterDoOperationEventArgs e)
+{
+    base.AfterDoOperation(e);
+
+    if (e.Operation == null) return;
+
+    string op = e.Operation.Operation;
+    if (string.IsNullOrWhiteSpace(op)) op = e.Operation.Id;
+    if (!string.Equals(op, "Save", StringComparison.OrdinalIgnoreCase)) return;
+
+    // 保存失败不刷新，避免刷掉界面上未保存的输入
+    if (e.OperationResult != null && !e.OperationResult.IsSuccess) return;
+
+    try { this.View.Refresh(); }
+    catch { this.View.UpdateView(); }
+}
+```
+
+要点：
+
+1. 必须在**表单插件**里做；操作插件没有 `View`。
+2. 只处理 Save；提交/审核/删除不刷新。
+3. 保存失败不刷新，避免丢界面输入。
+4. `View.Refresh()` 整单重载，光标/页签会回到默认；只想刷指定字段时用 `SetValue + UpdateView`。
+5. `e.Operation.Operation` 可能为空，回退到 `e.Operation.Id`。
+
 ## 3. 动态表单插件 AbstractDynamicFormPlugIn
 
 命名空间：`Kingdee.BOS.Core.DynamicForm.PlugIn`
@@ -358,6 +393,17 @@ public class QtyValidator : AbstractValidator
 4. 循环里保存/下推，行数被放大。
 5. 成员变量存当前单据。
 6. 校验器只 throw 不 `AddError`。
+7. 整段 `try { ... } catch { }` 会让回写失败完全静默：数据库没写、界面没提示。至少按功能分开 catch，诊断时把异常写日志/临时表或临时去掉 catch。
+8. 在 `EndOperationTransaction` 直接 SQL 回写后，界面不会自动刷新；需要时配表单插件 `AfterDoOperation + View.Refresh()`。
+
+### 4.5 事务内直接 SQL 回写
+
+`EndOperationTransaction` 在保存事务内，适合直接 SQL 回写；`AfterExecuteOperationTransaction` 在提交后，适合日志、通知、异步任务。
+
+- 直接 SQL 更新的列不会出现在保存操作返回给表单的数据里，界面不会自动刷新；需要时配表单插件刷新。
+- 回写尽量用集合 SQL（`UPDATE ... FROM ... JOIN`），不要按行循环；只更新值确实变化的行。
+- 一张单多行时按单据内码批量处理，不要逐行查库。
+- 大结果集在 SQL 内聚合后再回写，不要把几十列 × 几千行搬进 C#（详见 `references/sql-server-patterns.md` 第 12 节）。
 
 ## 5. 转换插件 AbstractConvertPlugIn
 
@@ -427,6 +473,8 @@ DynamicObjectCollection rows = DBUtils.ExecuteDynamicObject(
 - `DynamicObject` 用属性名：`bill["BillNo"]`、`entry["Qty"]`。
 - `Model.GetValue` 用字段 Key：`"FBillNo"`、`"FQty"`。
 - SQL 里用数据库列：`FBILLNO`、`FQTY`。
+- `SqlParam` 解析不到时可能报 CS1503（`SqlParam[]` 不能转换为 `IEnumerable<Kingdee.BOS.SqlParam>`）。用全限定名 `Kingdee.BOS.SqlParam`、`Kingdee.BOS.KDDbType`，并传 `List<...>`（不要传数组）；命名实参保留 `paramList:`。
+- `DBUtils.Execute` 可以直接执行多语句批次：临时表 DDL + `INSERT ... EXEC` + `GROUP BY` + `UPDATE` 放在同一段 SQL 里（批内自己 `DROP TABLE #tmp`），不需要拆成多次调用。
 
 ## 7. 部署与调试
 

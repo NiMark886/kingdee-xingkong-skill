@@ -316,3 +316,120 @@ having sum(e.FREALQTY) <> 0;
 | 批号匹配不上 | 拿文本去比分录表 ID | 关联 `T_BD_LOTMASTER.FLOTID` |
 | 参数超过 2100 个 | SQL Server 参数上限 | 每 500~1000 个分批 |
 | 报表慢 | 全表扫描、缺索引、`SELECT *` | 列裁剪、建索引、看执行计划 |
+| `INSERT EXEC 语句不能嵌套` | 外层过程内部已经用了 `INSERT ... EXEC` | 直接执行外层过程，或改调内层过程后自己汇总 |
+| 8114 且错误行在内层过程的 SELECT | `INSERT EXEC` 按列位置写入，调用方临时表列错位 | 同步临时表的列数、顺序、类型 |
+
+## 12. INSERT EXEC：嵌套、列顺序与存储过程取数
+
+### 12.1 嵌套限制
+
+```sql
+-- proc_outer 内部已经有 INSERT ... EXEC 时，下面这句会报
+-- “INSERT EXEC 语句不能嵌套”
+insert into #tmp
+exec dbo.proc_outer;
+```
+
+这不是过程坏了，是 T-SQL 规则。两种处理：
+
+```sql
+-- A. 直接执行外层过程，由客户端读结果集
+exec dbo.proc_outer;
+
+-- B. 改为调用不含 INSERT EXEC 的内层过程，自己汇总
+insert into #tmp
+exec dbo.proc_inner;   -- proc_inner 内部只有 SELECT/临时表
+```
+
+### 12.2 按列位置写入（最容易踩）
+
+`INSERT ... EXEC` 只按**列位置**匹配，不看列名。临时表必须与过程结果集的列数、顺序、类型完全一致。
+
+内层过程最终 SELECT 增删/调序一列后：
+
+- 报“列名或所提供值的数目与表定义不匹配”；
+- 或报 8114/类型转换，且错误行指向**内层过程最后一条 SELECT**，而不是调用方。
+
+排查：
+
+```sql
+select object_definition(object_id('dbo.proc_inner')) as 定义;
+-- 对比最终 SELECT 的列数、顺序、类型
+-- 与所有调用方的临时表定义逐一核对
+```
+
+冒烟测试（只返回 1 行，验证过程能跑又不刷屏）：
+
+```sql
+set rowcount 1;
+exec dbo.proc_inner;
+set rowcount 0;
+```
+
+> 维护建议：结果集列多（几十列）时，在代码库维护一份“过程输出列清单”；改内层过程时同步检查所有 `INSERT EXEC` 调用方。
+
+### 12.3 结果集不要在应用层搬运
+
+宽结果集（几十列 × 几千行）全部读进 `DynamicObject` 再在 C# 里匹配，既慢又容易受列名映射/超时影响。能下推到 SQL 的就下推：
+
+```sql
+if object_id('tempdb..#tmp') is not null drop table #tmp;
+create table #tmp( /* 与 proc_inner 输出一致 */ );
+
+insert into #tmp exec dbo.proc_inner;
+
+;with s as (
+    select 键1, 键2,
+           sum(数量) as 数量,
+           sum(金额) as 金额
+    from #tmp
+    group by 键1, 键2
+)
+update e
+set e.F_CUST_VALUE = s.金额 / s.数量
+from 单据分录表 e
+inner join 主档表 m on m.FID = e.FMATERIALID
+inner join s on s.键1 = m.编号 and s.键2 = m.属性
+where e.FID in ( /* 本单内码列表 */ )
+  and s.数量 <> 0
+  and s.金额 is not null;
+```
+
+### 12.4 多键匹配与兜底
+
+1. 同一键在结果集里有多行时，先按 `SUM(金额) / NULLIF(SUM(数量), 0)` 加权，不要循环赋值（后面的行会覆盖前面的行）。
+2. `SUM(数量) = 0` 或 `SUM(金额) IS NULL` 时不写值，避免写入 0 或 NULL 覆盖人工值。
+3. 字符串键两侧统一 `LTRIM(RTRIM(...))`；尺寸/型号类文本统一 `Φ/φ`、`×/X`、`mm`、空格等写法。
+4. 匹配优先级：业务主键（编码/内码）→ 名称类字段兜底；兜底只补第一次没匹配上的行：
+
+```sql
+if object_id('tempdb..#updated') is not null drop table #updated;
+create table #updated(FENTRYID bigint not null primary key);
+
+-- s：按业务主键分组的 CTE（结构同 12.3）
+update e
+set e.F_CUST_VALUE = s.金额 / s.数量
+output inserted.FENTRYID into #updated(FENTRYID)
+from 单据分录表 e
+inner join 主档表 m on m.FID = e.FMATERIALID
+inner join s on s.键1 = m.编号 and s.键2 = m.属性
+where e.FID in ( /* 本单内码列表 */ )
+  and s.数量 <> 0
+  and s.金额 is not null;
+
+-- 第二层：换一个键再匹配，只补没更新过的行
+-- s2：按名称分组的 CTE，结构与 s 相同
+update e
+set e.F_CUST_VALUE = s2.金额 / s2.数量
+from 单据分录表 e
+inner join 主档表 m on m.FID = e.FMATERIALID
+inner join s2 on s2.键1 = m.名称 and s2.键2 = m.属性
+where e.FID in ( /* 本单内码列表 */ )
+  and not exists (
+        select 1 from #updated u where u.FENTRYID = e.FENTRYID
+  )
+  and s2.数量 <> 0
+  and s2.金额 is not null;
+```
+
+> 用 `OUTPUT` 记录已更新的分录，比 `WHERE 字段 IS NULL` 可靠：decimal 字段默认常常是 0，不是 NULL。

@@ -1,6 +1,6 @@
 ---
 name: kingdee-xingkong-development
-description: Use when developing or debugging Kingdee K/3 Cloud (金蝶云星空) BOS customizations: bill form plugins, dynamic form plugins, operation service plugins, convert plugins, simple report services, report SQL or stored procedures, field autofill on material or lot selection, lot text parsing, unit weight or unit amount calculations, SQL numeric conversion errors, or when plugin fields, report column order, bill status filtering, push-down duplication, or inventory deduction behave unexpectedly.
+description: Use when developing or debugging Kingdee K/3 Cloud (金蝶云星空) BOS customizations: bill form plugins, dynamic form plugins, operation service plugins, convert plugins, simple report services, report SQL or stored procedures, field autofill on material or lot selection, lot text parsing, unit weight or unit amount calculations, SQL numeric conversion errors, saving does not refresh the form after an operation plugin writes the database directly, stored procedure results are empty inside a plugin, INSERT EXEC nesting or column-order mismatches, weighted multi-key cost matching, or when plugin fields, report column order, bill status filtering, push-down duplication, or inventory deduction behave unexpectedly.
 ---
 
 # 金蝶云星空二开（K/3 Cloud）
@@ -43,6 +43,39 @@ description: Use when developing or debugging Kingdee K/3 Cloud (金蝶云星空
 - 批号文本能解析业务属性时优先解析，解析不到再查入库历史；查不到时不要覆盖人工值。
 - 派生字段每次按基础值全量重算，不用 `+=`；`BeforeSave` 再统一刷新一遍。
 - 表单插件只覆盖界面；WebAPI、下推、引入要走操作服务插件。
+
+## 保存后写库与界面刷新
+
+- 操作服务插件在 `EndOperationTransaction` 里直接 SQL 回写的值，**不在保存操作返回的表单数据里**：数据库已经更新，但当前界面仍显示旧值，退出重进才看得到。
+- 表单插件才能拿到 `View`；操作插件没有界面对象。需要保存后立即显示时，在单据上再注册一个表单插件：
+
+```csharp
+public override void AfterDoOperation(AfterDoOperationEventArgs e)
+{
+    base.AfterDoOperation(e);
+
+    if (e.Operation == null) return;
+
+    string op = e.Operation.Operation;
+    if (string.IsNullOrWhiteSpace(op)) op = e.Operation.Id;
+    if (!string.Equals(op, "Save", StringComparison.OrdinalIgnoreCase)) return;
+
+    // 保存失败不刷新，避免把界面上未保存的输入刷掉
+    if (e.OperationResult != null && !e.OperationResult.IsSuccess) return;
+
+    try { this.View.Refresh(); }        // 整单从数据库重新加载
+    catch { this.View.UpdateView(); }   // 退化为刷新控件显示
+}
+```
+
+- `View.Refresh()` 是整单重载，光标/页签可能回到默认位置；只改少量字段时也可以按行 `SetValue + UpdateView`。
+
+## 存储过程取数
+
+- `INSERT INTO #t EXEC dbo.proc` 要求 `proc` 内部不能再有 `INSERT ... EXEC`，否则报“INSERT EXEC 语句不能嵌套”。这是 T-SQL 规则，不代表过程坏了。
+- `INSERT ... EXEC` 按**列位置**写入，不按列名。内层过程最终 SELECT 增删/调序一列，所有外层临时表都会错位；常见表现是错误行指向内层过程最后一条 SELECT，报 8114/类型转换。
+- 结果集很宽（几十列 × 几千行）时，不要全部搬到 C# 再匹配；优先在 SQL 里 `INSERT EXEC 内层过程 → GROUP BY → UPDATE`，只把最终值回写。
+- 详见 `references/sql-server-patterns.md` 第 12 节。
 
 ## 常用 API
 
@@ -93,17 +126,20 @@ DBUtils.Execute(this.Context, sql, paramList: paramList);
 | 插件不触发 | DLL 没进 bin、没注册、类不是 public、没回收 IIS | 按部署清单逐项检查 |
 | `BeforeSave` 编译报错 / 基类没有该方法 | 单据插件误用 `AbstractDynamicFormPlugIn` | 单据用 `AbstractBillPlugIn`，动态表单用 `BeforeDoOperation` |
 | 界面有值、数据库为 0 | 单据没保存、查错单号、旧 DLL 还在跑 | 保存后再查，核对单号与 DLL 版本 |
+| 保存后界面看不到插件直接写库的值 | 操作插件在保存事务内直接 SQL 回写，保存返回的数据里没有 | 加表单插件 `AfterDoOperation` 判断 Save 成功后 `View.Refresh()` |
+| 存储过程在 SSMS 有数据，插件里取不到 | `INSERT EXEC` 嵌套、结果集列错位、宽结果集映射失败，异常又被 `catch {}` 吞掉 | 改为 SQL 内聚合；诊断时直接 `EXEC` 过程，再核对临时表列顺序 |
+| `INSERT INTO #t EXEC proc` 报 8114/列数不匹配 | 按列位置写入；内层过程 SELECT 的列数/顺序/类型变了 | 同步所有调用方临时表；错误行常指向内层过程最后一条 SELECT |
 | 只带出部分字段 | 字段不在当前实体、未加载、某个 `SetValue` 抛异常中断 | 先 `HasField` 再安全读写；确认表头/分录 |
 | SQL 报 8114（nvarchar → numeric） | `ISNULL(数字列, N'')`；`UNION`/`CASE` 类型优先级把整列当 numeric | 先 `CONVERT(NVARCHAR(500), 列)` 再 `ISNULL`；所有分支显式统一类型 |
 | 批号带不出长度 | 拿批号文本去比分录表 ID；批号文本属性取错 | 用 `obj["Id"]` 关联批号主档；按候选键取文本；先解析再回退 SQL |
 
 ## 参考文件
 
-- `references/plugin-development.md`：基类、事件顺序、表单/动态表单/操作/转换插件模板
+- `references/plugin-development.md`：基类、事件顺序、表单/动态表单/操作/转换插件模板、保存后刷新
 - `references/autofill-and-lot.md`：选物料/批号自动带值、安全读写字段、批号内码与文本、公式联动
 - `references/report-plugin.md`：简单账表、ReportProperty、`ColIndex`、两级表头、分组汇总
-- `references/sql-server-patterns.md`：表名规律、单据状态、扣减/反写/下推防重 SQL、NULL 与匹配、隐式类型转换
-- `references/troubleshooting.md`：现象 → 原因 → 修复（通用案例，已脱敏）
+- `references/sql-server-patterns.md`：表名规律、单据状态、扣减/反写/下推防重 SQL、NULL 与匹配、隐式类型转换、`INSERT EXEC` 列顺序与存储过程内聚合
+- `references/troubleshooting.md`：现象 → 原因 → 修复（通用案例，已脱敏；含保存后不刷新、存储过程取数为空、`INSERT EXEC` 列错位）
 - `scripts/inspect-api.ps1`：没有 SDK 文档时反射查 Kingdee DLL 的类、属性、方法
 - 深入阅读：`E:\aiknowledge\ku1\kingdee-xingkong\金蝶云星空二开详细学习笔记.md`
 
