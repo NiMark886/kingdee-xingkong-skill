@@ -132,10 +132,14 @@ DBUtils.Execute(this.Context, sql, paramList: paramList);
 | 只带出部分字段 | 字段不在当前实体、未加载、某个 `SetValue` 抛异常中断 | 先 `HasField` 再安全读写；确认表头/分录 |
 | SQL 报 8114（nvarchar → numeric） | `ISNULL(数字列, N'')`；`UNION`/`CASE` 类型优先级把整列当 numeric | 先 `CONVERT(NVARCHAR(500), 列)` 再 `ISNULL`；所有分支显式统一类型 |
 | 批号带不出长度 | 拿批号文本去比分录表 ID；批号文本属性取错 | 用 `obj["Id"]` 关联批号主档；按候选键取文本；先解析再回退 SQL |
+| 某字段只在特定类型下必录，BOS 勾了必录后所有类型都拦 | 字段级必录全局生效，插件 `SetMustInput(false)` 只改控件 | 取消字段级必录，改由实体服务规则/校验器按条件设置必录 |
+| 动态隐藏字段后保存仍提示必录 | 隐藏只改外观，后台仍按元数据/校验器校验 | 同步取消字段必录或调整校验器条件 |
+| 保存报“在位置 0 处没有任何行” | 插件对空 `DataTable`/`DataRowCollection` 取 `Rows[0]` | 取值前判 `Rows.Count`；按错误编号查服务器日志堆栈；停用新插件做对照 |
 
 ## 参考文件
 
 - `references/plugin-development.md`：基类、事件顺序、表单/动态表单/操作/转换插件模板、保存后刷新
+- `references/field-control.md`：字段动态显隐、动态必录、F7 过滤、元数据排查（T_META_OBJECTTYPE）、保存前界面计算
 - `references/autofill-and-lot.md`：选物料/批号自动带值、安全读写字段、批号内码与文本、公式联动
 - `references/report-plugin.md`：简单账表、ReportProperty、`ColIndex`、两级表头、分组汇总
 - `references/sql-server-patterns.md`：表名规律、单据状态、扣减/反写/下推防重 SQL、NULL 与匹配、隐式类型转换、`INSERT EXEC` 列顺序与存储过程内聚合

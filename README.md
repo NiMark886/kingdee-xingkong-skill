@@ -25,6 +25,7 @@ C:\Users\Administrator\.claude\skills\kingdee-xingkong-development\
 - 下推、反写、单据转换、关联数量
 - 星空存储过程、即时库存、生产领料扣减、材料工艺匹配
 - 选物料/批号自动带值、按批号带出长度、公式联动、保存前刷新
+- 字段动态显隐、动态必录、基础资料 F7 过滤、元数据字段排查
 - 字段 Key、账表列顺序、`ShowErrMessage`、`MessageBoxType`、SQL 8114 类型转换
 
 ## 文件结构
@@ -33,6 +34,7 @@ C:\Users\Administrator\.claude\skills\kingdee-xingkong-development\
 |---|---|
 | `SKILL.md` | 主入口：选型表、开发流程、三条铁律、自动带值、常用 API、高频坑 |
 | `references/plugin-development.md` | 表单/动态表单/操作/转换插件事件与模板 |
+| `references/field-control.md` | 字段动态显隐与必录、F7 过滤、元数据排查、保存前界面计算 |
 | `references/autofill-and-lot.md` | 选物料/批号自动带值、安全读写字段、批号内码与文本、公式联动 |
 | `references/report-plugin.md` | 简单账表、`ReportProperty`、`ListHeader.ColIndex`、两级表头、分组汇总 |
 | `references/sql-server-patterns.md` | 表名规律、单据状态、扣减/反写/下推防重 SQL、隐式类型转换 |
